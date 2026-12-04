@@ -13,17 +13,18 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 	return 0;
 }
 
-static s32 lsv_raid1_submit_read(struct lsv_vdev *vdev, struct lsv_vio *io)
+static s32 lsv_raid1_submit_read(struct lsv_vio *io)
 {
 	struct lsv_vdev_target target;
 
 	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
-	target.member = &vdev->members[0];
-	return lsv_vdev_member_submit(vdev, io, &target);
+	target.member = &io->vdev->members[0];
+	return lsv_vdev_member_submit(io, &target);
 }
 
-static s32 lsv_raid1_submit_write(struct lsv_vdev *vdev, struct lsv_vio *io)
+static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 {
+	struct lsv_vdev *vdev = io->vdev;
 	struct lsv_vdev_target target;
 	u32 i;
 	s32 rc;
@@ -43,13 +44,13 @@ static s32 lsv_raid1_submit_write(struct lsv_vdev *vdev, struct lsv_vio *io)
 	return 0;
 }
 
-static s32 lsv_raid1_submit(struct lsv_vdev *vdev, struct lsv_vio *io)
+static s32 lsv_raid1_submit(struct lsv_vio *io)
 {
 	if (bio_op(io->bio) == REQ_OP_READ)
-		return lsv_raid1_submit_read(vdev, io);
+		return lsv_raid1_submit_read(io);
 
 	if (bio_op(io->bio) == REQ_OP_WRITE)
-		return lsv_raid1_submit_write(vdev, io);
+		return lsv_raid1_submit_write(io);
 
 	return -EOPNOTSUPP;
 }

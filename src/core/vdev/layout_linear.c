@@ -21,8 +21,9 @@ static s32 lsv_linear_geometry(struct lsv_vdev *vdev)
 	return 0;
 }
 
-static s32 lsv_linear_submit(struct lsv_vdev *vdev, struct lsv_vio *io)
+static s32 lsv_linear_submit(struct lsv_vio *io)
 {
+	struct lsv_vdev *vdev = io->vdev;
 	struct lsv_vdev_target target;
 	sector_t member_offset = io->vsector;
 	u32 i;
@@ -40,7 +41,7 @@ static s32 lsv_linear_submit(struct lsv_vdev *vdev, struct lsv_vio *io)
 		target.member = &vdev->members[i];
 		target.member_sector = LSV_MEMBER_META_SECTORS + member_offset;
 
-		return lsv_vdev_member_submit(vdev, io, &target);
+		return lsv_vdev_member_submit(io, &target);
 	}
 
 	return -EIO;

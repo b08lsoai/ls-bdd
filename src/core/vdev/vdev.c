@@ -226,7 +226,7 @@ s32 lsv_vdev_submit(struct lsv_vdev *vdev, struct bio *piece, sector_t vsector)
 		return -ENOMEM;
 
 	vio->vsector = vsector;
-	rc = vdev->ops->submit(vdev, vio);
+	rc = vdev->ops->submit(vio);
 	if (rc < 0)
 	{
 		spin_lock_irqsave(&vio->lock, flags);
@@ -259,7 +259,7 @@ s32 lsv_vdev_flush(struct lsv_vdev *vdev, struct bio *piece)
 			.member_sector = 0,
 		};
 
-		rc = lsv_vdev_member_submit(vdev, vio, &target);
+		rc = lsv_vdev_member_submit(vio, &target);
 		if (rc < 0)
 		{
 			spin_lock_irqsave(&vio->lock, flags);
@@ -330,7 +330,7 @@ static void lsv_member_endio(struct bio *clone)
 		lsv_vio_complete(io);
 }
 
-s32 lsv_vdev_member_submit(struct lsv_vdev *vdev, struct lsv_vio *io, const struct lsv_vdev_target *t)
+s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t)
 {
 	struct lsv_member_io *member_io;
 	struct bio *clone;
@@ -339,7 +339,7 @@ s32 lsv_vdev_member_submit(struct lsv_vdev *vdev, struct lsv_vio *io, const stru
 	if (!member_io)
 		return -ENOMEM;
 
-	clone = bio_alloc_clone(t->member->bd, io->bio, GFP_NOIO, &vdev->bio_set);
+	clone = bio_alloc_clone(t->member->bd, io->bio, GFP_NOIO, &io->vdev->bio_set);
 	if (!clone)
 	{
 		kfree(member_io);

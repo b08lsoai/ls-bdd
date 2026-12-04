@@ -53,7 +53,7 @@ struct lsv_layout_ops
 	enum lsv_layout_type type;
 
 	s32 (*geometry)(struct lsv_vdev *vdev);
-	s32 (*submit)(struct lsv_vdev *vdev, struct lsv_vio *io);
+	s32 (*submit)(struct lsv_vio *io);
 	void (*destroy)(struct lsv_vdev *vdev);
 };
 
@@ -103,6 +103,6 @@ s32 lsv_vdev_flush(struct lsv_vdev *vdev, struct bio *piece);
 /* buf must be directly mapped and the transfer must fit within one cell. */
 s32 lsv_vdev_io_sync(struct lsv_vdev *vdev, enum req_op op, sector_t vsector, void *buf, size_t len);
 
-s32 lsv_vdev_member_submit(struct lsv_vdev *vdev, struct lsv_vio *io, const struct lsv_vdev_target *t);
+s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t);
 
 #endif
