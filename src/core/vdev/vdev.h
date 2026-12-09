@@ -9,8 +9,14 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
-/* Sectors reserved at the head of the backing device for metadata. */
+// Sectors reserved at the head of the backing device for metadata
 #define LSV_MEMBER_META_SECTORS 32
+
+struct lsv_member_io
+{
+	struct lsv_vio *io;
+	u32 member_index;
+};
 
 struct lsv_back
 {
@@ -32,7 +38,7 @@ struct lsv_vdev;
 struct lsv_vdev_target
 {
 	struct lsv_back *member;
-	sector_t member_sector; /* Sector counted from the start of the member. */
+	sector_t member_sector; // Sector counted from the start of the member
 };
 
 struct lsv_vio
@@ -42,8 +48,8 @@ struct lsv_vio
 
 	sector_t vsector;
 
-	atomic_t pending; /* Member bios plus one reference while submitting. */
-	spinlock_t lock; /* Protects status in submit and endio. */
+	atomic_t pending; // Member bios plus one reference while submitting
+	spinlock_t lock; // Protects status in submit and endio
 	blk_status_t status;
 };
 
@@ -55,6 +61,10 @@ struct lsv_layout_ops
 	s32 (*geometry)(struct lsv_vdev *vdev);
 	s32 (*submit)(struct lsv_vio *io);
 	void (*destroy)(struct lsv_vdev *vdev);
+
+	/* Record one member attempt, including a failure to submit its clone. */
+	void (*member_result)(struct lsv_vio *io, u32 index, blk_status_t status);
+	void (*finish_write)(struct lsv_vio *io);
 };
 
 struct lsv_vdev_params
@@ -79,6 +89,7 @@ struct lsv_vdev
 
 	struct bio_set bio_set;
 
+	size_t write_io_size; // Full size of a data-write request, including lsv_vio
 	void *layout_priv;
 };
 

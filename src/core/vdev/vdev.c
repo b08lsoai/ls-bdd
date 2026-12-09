@@ -9,12 +9,6 @@
 
 #include "core/vdev/vdev.h"
 
-struct lsv_member_io
-{
-	struct lsv_vio *io;
-	struct lsv_back *member;
-};
-
 extern const struct lsv_layout_ops lsv_layout_linear_ops;
 extern const struct lsv_layout_ops lsv_layout_raid0_ops;
 extern const struct lsv_layout_ops lsv_layout_raid1_ops;
@@ -142,7 +136,7 @@ s32 lsv_vdev_create(const struct lsv_vdev_params *params, struct lsv_vdev **out)
 	return 0;
 
 destroy_layout:
-	/* geometry may have allocated private state before failing. */
+	// geometry may have allocated private state before failing
 	if (vdev->ops->destroy)
 		vdev->ops->destroy(vdev);
 	bioset_exit(&vdev->bio_set);
@@ -190,11 +184,21 @@ sector_t lsv_vdev_capacity_sectors(const struct lsv_vdev *vdev)
 	return vdev->capacity_sectors;
 }
 
+static bool lsv_is_data_write(struct bio *bio)
+{
+	// A standalone flush can use REQ_OP_WRITE with zero sectors
+	return bio_op(bio) == REQ_OP_WRITE && bio_sectors(bio);
+}
+
 static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 {
 	struct lsv_vio *vio;
 
-	vio = kzalloc(sizeof(*vio), GFP_NOIO);
+	size_t size = sizeof(*vio);
+
+	if (lsv_is_data_write(piece) && vdev->write_io_size)
+		size = vdev->write_io_size;
+	vio = kzalloc(size, GFP_NOIO);
 	if (!vio)
 		return NULL;
 
@@ -202,7 +206,7 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 	vio->vdev = vdev;
 	vio->status = BLK_STS_OK;
 	spin_lock_init(&vio->lock);
-	/* A clone may finish before the submitter has issued the next one. */
+	// A clone may finish before the submitter has issued the next one
 	atomic_set(&vio->pending, 1);
 
 	return vio;
@@ -210,6 +214,9 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 
 static void lsv_vio_complete(struct lsv_vio *io)
 {
+	if (io->vdev->ops->finish_write && lsv_is_data_write(io->bio))
+		io->vdev->ops->finish_write(io);
+
 	io->bio->bi_status = io->status;
 	bio_endio(io->bio);
 	kfree(io);
@@ -289,7 +296,7 @@ s32 lsv_vdev_io_sync(struct lsv_vdev *vdev, enum req_op op, sector_t vsector, vo
 
 	might_sleep();
 
-	/* Nested bios may stay queued until this task returns from submission. */
+	// Nested bios may stay queued until this task returns from submission
 	if (WARN_ON_ONCE(current->bio_list))
 		return -EDEADLK;
 
@@ -315,7 +322,9 @@ static void lsv_member_endio(struct bio *clone)
 	struct lsv_vio *io = member_io->io;
 	unsigned long flags;
 
-	if (clone->bi_status != BLK_STS_OK)
+	if (io->vdev->ops->member_result && lsv_is_data_write(io->bio))
+		io->vdev->ops->member_result(io, member_io->member_index, clone->bi_status);
+	else if (clone->bi_status != BLK_STS_OK)
 	{
 		spin_lock_irqsave(&io->lock, flags);
 		if (io->status == BLK_STS_OK)
@@ -347,7 +356,7 @@ s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t)
 	}
 
 	member_io->io = io;
-	member_io->member = t->member;
+	member_io->member_index = t->member - io->vdev->members;
 
 	clone->bi_iter.bi_sector = t->member_sector;
 	clone->bi_private = member_io;
