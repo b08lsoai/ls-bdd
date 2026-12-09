@@ -51,6 +51,10 @@ struct lsv_vio
 	atomic_t pending; // Member bios plus one reference while submitting
 	spinlock_t lock; // Protects status in submit and endio
 	blk_status_t status;
+
+	/* Record one member attempt, including a failure to submit its clone. */
+	void (*member_result)(struct lsv_vio *io, u32 index, blk_status_t status);
+	void (*finish)(struct lsv_vio *io);
 };
 
 struct lsv_layout_ops
@@ -61,10 +65,6 @@ struct lsv_layout_ops
 	s32 (*geometry)(struct lsv_vdev *vdev);
 	s32 (*submit)(struct lsv_vio *io);
 	void (*destroy)(struct lsv_vdev *vdev);
-
-	/* Record one member attempt, including a failure to submit its clone. */
-	void (*member_result)(struct lsv_vio *io, u32 index, blk_status_t status);
-	void (*finish_write)(struct lsv_vio *io);
 };
 
 struct lsv_vdev_params

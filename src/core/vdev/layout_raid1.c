@@ -21,7 +21,7 @@ struct lsv_raid1_write
 	u8 result[]; // One lsv_raid1_result per member for this write
 };
 
-static void lsv_raid1_member_result(struct lsv_vio *io, u32 index, blk_status_t status)
+static void lsv_raid1_write_result(struct lsv_vio *io, u32 index, blk_status_t status)
 {
 	struct lsv_raid1_write *write = container_of(io, struct lsv_raid1_write, io);
 
@@ -117,6 +117,9 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 	u32 i;
 	s32 rc = -EIO;
 
+	io->member_result = lsv_raid1_write_result;
+	io->finish = lsv_raid1_finish_write;
+
 	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
 	for (i = lsv_raid1_next_in_sync(vdev, 0); i < vdev->nr_members;
 	     i = lsv_raid1_next_in_sync(vdev, i + 1))
@@ -126,7 +129,7 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 		rc = lsv_vdev_member_submit(io, &target);
 		if (rc < 0)
 		{
-			lsv_raid1_member_result(io, i, errno_to_blk_status(rc));
+			lsv_raid1_write_result(io, i, errno_to_blk_status(rc));
 			continue;
 		}
 
@@ -157,7 +160,5 @@ const struct lsv_layout_ops lsv_layout_raid1_ops = {
 	.type = LSV_LAYOUT_RAID1,
 	.geometry = lsv_raid1_geometry,
 	.submit = lsv_raid1_submit,
-	.member_result = lsv_raid1_member_result,
-	.finish_write = lsv_raid1_finish_write,
 	.destroy = lsv_raid1_destroy,
 };

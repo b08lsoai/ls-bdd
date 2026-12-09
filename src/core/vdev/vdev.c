@@ -214,8 +214,8 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 
 static void lsv_vio_complete(struct lsv_vio *io)
 {
-	if (io->vdev->ops->finish_write && lsv_is_data_write(io->bio))
-		io->vdev->ops->finish_write(io);
+	if (io->finish)
+		io->finish(io);
 
 	io->bio->bi_status = io->status;
 	bio_endio(io->bio);
@@ -322,8 +322,8 @@ static void lsv_member_endio(struct bio *clone)
 	struct lsv_vio *io = member_io->io;
 	unsigned long flags;
 
-	if (io->vdev->ops->member_result && lsv_is_data_write(io->bio))
-		io->vdev->ops->member_result(io, member_io->member_index, clone->bi_status);
+	if (io->member_result)
+		io->member_result(io, member_io->member_index, clone->bi_status);
 	else if (clone->bi_status != BLK_STS_OK)
 	{
 		spin_lock_irqsave(&io->lock, flags);
