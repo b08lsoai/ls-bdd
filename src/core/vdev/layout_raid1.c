@@ -96,12 +96,12 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 	return 0;
 }
 
-static s32 lsv_raid1_submit_read(struct lsv_vio *io)
+static s32 lsv_raid1_read_from(struct lsv_vio *io, u32 start)
 {
 	struct lsv_vdev_target target;
-	u32 index = lsv_raid1_next_in_sync(io->vdev, 0);
+	u32 index = lsv_raid1_next_in_sync(io->vdev, start);
 
-	if (index == io->vdev->nr_members)
+	if (index >= io->vdev->nr_members)
 		return -EIO;
 
 	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
@@ -142,7 +142,7 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 static s32 lsv_raid1_submit(struct lsv_vio *io)
 {
 	if (bio_op(io->bio) == REQ_OP_READ)
-		return lsv_raid1_submit_read(io);
+		return lsv_raid1_read_from(io, 0);
 
 	if (bio_op(io->bio) == REQ_OP_WRITE)
 		return lsv_raid1_submit_write(io);
