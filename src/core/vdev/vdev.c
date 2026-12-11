@@ -219,7 +219,8 @@ void lsv_vio_complete(struct lsv_vio *io)
 	if (io->finish)
 		io->finish(io);
 
-	io->bio->bi_status = io->status;
+	if (io->status != BLK_STS_OK && io->bio->bi_status == BLK_STS_OK)
+		io->bio->bi_status = io->status;
 	bio_endio(io->bio);
 	kfree(io);
 }
