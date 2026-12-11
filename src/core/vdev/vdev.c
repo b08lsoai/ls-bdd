@@ -196,7 +196,9 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 
 	size_t size = sizeof(*vio);
 
-	if (lsv_is_data_write(piece) && vdev->write_io_size)
+	if (bio_op(piece) == REQ_OP_READ && vdev->read_io_size)
+		size = vdev->read_io_size;
+	else if (lsv_is_data_write(piece) && vdev->write_io_size)
 		size = vdev->write_io_size;
 	vio = kzalloc(size, GFP_NOIO);
 	if (!vio)
@@ -212,7 +214,7 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
 	return vio;
 }
 
-static void lsv_vio_complete(struct lsv_vio *io)
+void lsv_vio_complete(struct lsv_vio *io)
 {
 	if (io->finish)
 		io->finish(io);

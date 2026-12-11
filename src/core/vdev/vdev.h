@@ -89,6 +89,7 @@ struct lsv_vdev
 
 	struct bio_set bio_set;
 
+	size_t read_io_size;
 	size_t write_io_size; // Full size of a data-write request, including lsv_vio
 	void *layout_priv;
 };
@@ -114,6 +115,7 @@ s32 lsv_vdev_flush(struct lsv_vdev *vdev, struct bio *piece);
 /* buf must be directly mapped and the transfer must fit within one cell. */
 s32 lsv_vdev_io_sync(struct lsv_vdev *vdev, enum req_op op, sector_t vsector, void *buf, size_t len);
 
+void lsv_vio_complete(struct lsv_vio *io);
 s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t);
 
 #endif

@@ -38,6 +38,20 @@ static void lsv_raid1_write_result(struct lsv_vio *io, u32 index, blk_status_t s
 	write->result[index] = status == BLK_STS_OK ? LSV_RAID1_OK : LSV_RAID1_MISSED;
 }
 
+static void lsv_raid1_read_result(struct lsv_vio *io, u32 index, blk_status_t status)
+{
+	struct lsv_raid1_read *read = container_of(io, struct lsv_raid1_read, io);
+	struct lsv_raid1 *raid1 = io->vdev->layout_priv;
+
+	if (status == BLK_STS_OK)
+		return;
+
+	read->next_index = index + 1;
+	atomic_inc(&io->pending);
+	if (!queue_work(raid1->retry_wq, &read->retry_work))
+		atomic_dec(&io->pending);
+}
+
 static void lsv_raid1_finish_write(struct lsv_vio *io)
 {
 	struct lsv_raid1_write *write = container_of(io, struct lsv_raid1_write, io);
@@ -108,6 +122,7 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 		raid1->in_sync[i] = true;
 	}
 	vdev->layout_priv = raid1;
+	vdev->read_io_size = sizeof(struct lsv_raid1_read);
 	vdev->write_io_size = struct_size(write, result, vdev->nr_members);
 
 	return 0;
@@ -121,9 +136,25 @@ static s32 lsv_raid1_submit_read(struct lsv_vio *io, u32 start)
 	if (index >= io->vdev->nr_members)
 		return -EIO;
 
+	io->member_result = lsv_raid1_read_result;
+
 	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
 	target.member = &io->vdev->members[index];
 	return lsv_vdev_member_submit(io, &target);
+}
+
+static void lsv_raid1_retry_read(struct work_struct *work)
+{
+	struct lsv_raid1_read *read = container_of(work, struct lsv_raid1_read, retry_work);
+	struct lsv_vio *io = &read->io;
+	s32 rc;
+
+	rc = lsv_raid1_submit_read(io, read->next_index);
+	if (rc < 0)
+		io->status = errno_to_blk_status(rc);
+
+	if (atomic_dec_and_test(&io->pending))
+		lsv_vio_complete(io);
 }
 
 static s32 lsv_raid1_submit_write(struct lsv_vio *io)
@@ -159,7 +190,12 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 static s32 lsv_raid1_submit(struct lsv_vio *io)
 {
 	if (bio_op(io->bio) == REQ_OP_READ)
+	{
+		struct lsv_raid1_read *read = container_of(io, struct lsv_raid1_read, io);
+
+		INIT_WORK(&read->retry_work, lsv_raid1_retry_read);
 		return lsv_raid1_submit_read(io, 0);
+	}
 
 	if (bio_op(io->bio) == REQ_OP_WRITE)
 		return lsv_raid1_submit_write(io);
