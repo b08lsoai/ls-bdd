@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/workqueue.h>
+
 #include "core/vdev/vdev.h"
 
 enum lsv_raid1_result
@@ -11,8 +13,16 @@ enum lsv_raid1_result
 
 struct lsv_raid1
 {
+	struct workqueue_struct *retry_wq;
 	spinlock_t lock; // Protects in_sync[]
 	bool in_sync[];
+};
+
+struct lsv_raid1_read
+{
+	struct lsv_vio io;
+	struct work_struct retry_work;
+	u32 next_index;
 };
 
 struct lsv_raid1_write
@@ -85,6 +95,13 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 		return -ENOMEM;
 	}
 
+	raid1->retry_wq = alloc_workqueue("lsv_raid1_retry", WQ_MEM_RECLAIM, 0);
+	if (!raid1->retry_wq)
+	{
+		kfree(raid1);
+		return -ENOMEM;
+	}
+
 	spin_lock_init(&raid1->lock);
 	for (i = 0; i < vdev->nr_members; i++)
 	{
@@ -152,7 +169,13 @@ static s32 lsv_raid1_submit(struct lsv_vio *io)
 
 static void lsv_raid1_destroy(struct lsv_vdev *vdev)
 {
-	kfree(vdev->layout_priv);
+	struct lsv_raid1 *raid1 = vdev->layout_priv;
+
+	if (!raid1)
+		return;
+
+	destroy_workqueue(raid1->retry_wq);
+	kfree(raid1);
 }
 
 const struct lsv_layout_ops lsv_layout_raid1_ops = {
