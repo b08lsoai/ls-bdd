@@ -25,10 +25,11 @@ struct lsv_raid1_read
 	u32 next_index;
 };
 
+// Writes and flushes share per-member results
 struct lsv_raid1_write
 {
 	struct lsv_vio io;
-	u8 result[]; // One lsv_raid1_result per member for this write
+	u8 result[];
 };
 
 static void lsv_raid1_write_result(struct lsv_vio *io, u32 index, blk_status_t status)
@@ -157,7 +158,7 @@ static void lsv_raid1_retry_read(struct work_struct *work)
 		lsv_vio_complete(io);
 }
 
-static s32 lsv_raid1_submit_write(struct lsv_vio *io)
+static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *io, sector_t member_sector)
 {
 	struct lsv_vdev *vdev = io->vdev;
 	bool submitted = false;
@@ -165,19 +166,16 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 	u32 i;
 	s32 rc = -EIO;
 
-	io->member_result = lsv_raid1_write_result;
-	io->finish = lsv_raid1_finish_write;
-
-	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
+	target.member_sector = member_sector;
 	for (i = lsv_raid1_next_in_sync(vdev, 0); i < vdev->nr_members;
-		 i = lsv_raid1_next_in_sync(vdev, i + 1))
+	     i = lsv_raid1_next_in_sync(vdev, i + 1))
 	{
 		target.member = &vdev->members[i];
 
 		rc = lsv_vdev_member_submit(io, &target);
 		if (rc < 0)
 		{
-			lsv_raid1_write_result(io, i, errno_to_blk_status(rc));
+			io->member_result(io, i, errno_to_blk_status(rc));
 			continue;
 		}
 
@@ -185,6 +183,14 @@ static s32 lsv_raid1_submit_write(struct lsv_vio *io)
 	}
 
 	return submitted ? 0 : rc;
+}
+
+static s32 lsv_raid1_submit_write(struct lsv_vio *io)
+{
+	io->member_result = lsv_raid1_write_result;
+	io->finish = lsv_raid1_finish_write;
+
+	return lsv_raid1_submit_to_mirrors(io, LSV_MEMBER_META_SECTORS + io->vsector);
 }
 
 static s32 lsv_raid1_submit(struct lsv_vio *io)
@@ -203,6 +209,14 @@ static s32 lsv_raid1_submit(struct lsv_vio *io)
 	return -EOPNOTSUPP;
 }
 
+static s32 lsv_raid1_flush(struct lsv_vio *io)
+{
+	io->member_result = lsv_raid1_write_result;
+	io->finish = lsv_raid1_finish_write;
+
+	return lsv_raid1_submit_to_mirrors(io, 0);
+}
+
 static void lsv_raid1_destroy(struct lsv_vdev *vdev)
 {
 	struct lsv_raid1 *raid1 = vdev->layout_priv;
@@ -219,5 +233,6 @@ const struct lsv_layout_ops lsv_layout_raid1_ops = {
 	.type = LSV_LAYOUT_RAID1,
 	.geometry = lsv_raid1_geometry,
 	.submit = lsv_raid1_submit,
+	.flush = lsv_raid1_flush,
 	.destroy = lsv_raid1_destroy,
 };

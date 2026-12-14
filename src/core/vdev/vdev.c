@@ -184,21 +184,14 @@ sector_t lsv_vdev_capacity_sectors(const struct lsv_vdev *vdev)
 	return vdev->capacity_sectors;
 }
 
-static bool lsv_is_data_write(struct bio *bio)
-{
-	// A standalone flush can use REQ_OP_WRITE with zero sectors
-	return bio_op(bio) == REQ_OP_WRITE && bio_sectors(bio);
-}
-
-static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece)
+static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece, enum req_op op)
 {
 	struct lsv_vio *vio;
-
 	size_t size = sizeof(*vio);
 
-	if (bio_op(piece) == REQ_OP_READ && vdev->read_io_size)
+	if (op == REQ_OP_READ && vdev->read_io_size)
 		size = vdev->read_io_size;
-	else if (lsv_is_data_write(piece) && vdev->write_io_size)
+	else if ((op == REQ_OP_WRITE || op == REQ_OP_FLUSH) && vdev->write_io_size)
 		size = vdev->write_io_size;
 	vio = kzalloc(size, GFP_NOIO);
 	if (!vio)
@@ -231,7 +224,7 @@ s32 lsv_vdev_submit(struct lsv_vdev *vdev, struct bio *piece, sector_t vsector)
 	unsigned long flags;
 	s32 rc;
 
-	vio = lsv_vio_alloc(vdev, piece);
+	vio = lsv_vio_alloc(vdev, piece, bio_op(piece));
 	if (!vio)
 		return -ENOMEM;
 
@@ -255,28 +248,36 @@ s32 lsv_vdev_flush(struct lsv_vdev *vdev, struct bio *piece)
 {
 	struct lsv_vio *vio;
 	unsigned long flags;
-	s32 rc;
+	s32 error = 0;
 	u32 i;
 
-	vio = lsv_vio_alloc(vdev, piece);
+	vio = lsv_vio_alloc(vdev, piece, REQ_OP_FLUSH);
 	if (!vio)
 		return -ENOMEM;
 
-	for (i = 0; i < vdev->nr_members; i++)
+	if (vdev->ops->flush)
+		error = vdev->ops->flush(vio);
+	else
 	{
-		struct lsv_vdev_target target = {
-			.member = &vdev->members[i],
-			.member_sector = 0,
-		};
-
-		rc = lsv_vdev_member_submit(vio, &target);
-		if (rc < 0)
+		for (i = 0; i < vdev->nr_members; i++)
 		{
-			spin_lock_irqsave(&vio->lock, flags);
-			if (vio->status == BLK_STS_OK)
-				vio->status = errno_to_blk_status(rc);
-			spin_unlock_irqrestore(&vio->lock, flags);
+			struct lsv_vdev_target target = {
+				.member = &vdev->members[i],
+				.member_sector = 0,
+			};
+			s32 rc = lsv_vdev_member_submit(vio, &target);
+
+			if (rc < 0 && !error)
+				error = rc;
 		}
+	}
+
+	if (error < 0)
+	{
+		spin_lock_irqsave(&vio->lock, flags);
+		if (vio->status == BLK_STS_OK)
+			vio->status = errno_to_blk_status(error);
+		spin_unlock_irqrestore(&vio->lock, flags);
 	}
 
 	if (atomic_dec_and_test(&vio->pending))

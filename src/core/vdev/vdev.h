@@ -64,6 +64,7 @@ struct lsv_layout_ops
 
 	s32 (*geometry)(struct lsv_vdev *vdev);
 	s32 (*submit)(struct lsv_vio *io);
+	s32 (*flush)(struct lsv_vio *io);
 	void (*destroy)(struct lsv_vdev *vdev);
 };
 
@@ -90,7 +91,7 @@ struct lsv_vdev
 	struct bio_set bio_set;
 
 	size_t read_io_size;
-	size_t write_io_size; // Full size of a data-write request, including lsv_vio
+	size_t write_io_size; // Full size of a write or flush request, including lsv_vio
 	void *layout_priv;
 };
 
