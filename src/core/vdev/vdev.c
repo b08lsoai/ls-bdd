@@ -207,15 +207,15 @@ static struct lsv_vio *lsv_vio_alloc(struct lsv_vdev *vdev, struct bio *piece, e
 	return vio;
 }
 
-void lsv_vio_complete(struct lsv_vio *io)
+void lsv_vio_complete(struct lsv_vio *vio)
 {
-	if (io->finish)
-		io->finish(io);
+	if (vio->finish)
+		vio->finish(vio);
 
-	if (io->status != BLK_STS_OK && io->bio->bi_status == BLK_STS_OK)
-		io->bio->bi_status = io->status;
-	bio_endio(io->bio);
-	kfree(io);
+	if (vio->status != BLK_STS_OK && vio->bio->bi_status == BLK_STS_OK)
+		vio->bio->bi_status = vio->status;
+	bio_endio(vio->bio);
+	kfree(vio);
 }
 
 s32 lsv_vdev_submit(struct lsv_vdev *vdev, struct bio *piece, sector_t vsector)
@@ -323,27 +323,27 @@ s32 lsv_vdev_io_sync(struct lsv_vdev *vdev, enum req_op op, sector_t vsector, vo
 static void lsv_member_endio(struct bio *clone)
 {
 	struct lsv_member_io *member_io = clone->bi_private;
-	struct lsv_vio *io = member_io->io;
+	struct lsv_vio *vio = member_io->vio;
 	unsigned long flags;
 
-	if (io->member_result)
-		io->member_result(io, member_io->member_index, clone->bi_status);
+	if (vio->member_result)
+		vio->member_result(vio, member_io->member_index, clone->bi_status);
 	else if (clone->bi_status != BLK_STS_OK)
 	{
-		spin_lock_irqsave(&io->lock, flags);
-		if (io->status == BLK_STS_OK)
-			io->status = clone->bi_status;
-		spin_unlock_irqrestore(&io->lock, flags);
+		spin_lock_irqsave(&vio->lock, flags);
+		if (vio->status == BLK_STS_OK)
+			vio->status = clone->bi_status;
+		spin_unlock_irqrestore(&vio->lock, flags);
 	}
 
 	bio_put(clone);
 	kfree(member_io);
 
-	if (atomic_dec_and_test(&io->pending))
-		lsv_vio_complete(io);
+	if (atomic_dec_and_test(&vio->pending))
+		lsv_vio_complete(vio);
 }
 
-s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t)
+s32 lsv_vdev_member_submit(struct lsv_vio *vio, const struct lsv_vdev_target *t)
 {
 	struct lsv_member_io *member_io;
 	struct bio *clone;
@@ -352,21 +352,21 @@ s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t)
 	if (!member_io)
 		return -ENOMEM;
 
-	clone = bio_alloc_clone(t->member->bd, io->bio, GFP_NOIO, &io->vdev->bio_set);
+	clone = bio_alloc_clone(t->member->bd, vio->bio, GFP_NOIO, &vio->vdev->bio_set);
 	if (!clone)
 	{
 		kfree(member_io);
 		return -ENOMEM;
 	}
 
-	member_io->io = io;
-	member_io->member_index = t->member - io->vdev->members;
+	member_io->vio = vio;
+	member_io->member_index = t->member - vio->vdev->members;
 
 	clone->bi_iter.bi_sector = t->member_sector;
 	clone->bi_private = member_io;
 	clone->bi_end_io = lsv_member_endio;
 
-	atomic_inc(&io->pending);
+	atomic_inc(&vio->pending);
 	submit_bio_noacct(clone);
 	return 0;
 }

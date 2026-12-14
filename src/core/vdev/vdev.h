@@ -14,7 +14,7 @@
 
 struct lsv_member_io
 {
-	struct lsv_vio *io;
+	struct lsv_vio *vio;
 	u32 member_index;
 };
 
@@ -53,8 +53,8 @@ struct lsv_vio
 	blk_status_t status;
 
 	/* Record one member attempt, including a failure to submit its clone. */
-	void (*member_result)(struct lsv_vio *io, u32 index, blk_status_t status);
-	void (*finish)(struct lsv_vio *io);
+	void (*member_result)(struct lsv_vio *vio, u32 index, blk_status_t status);
+	void (*finish)(struct lsv_vio *vio);
 };
 
 struct lsv_layout_ops
@@ -63,8 +63,8 @@ struct lsv_layout_ops
 	enum lsv_layout_type type;
 
 	s32 (*geometry)(struct lsv_vdev *vdev);
-	s32 (*submit)(struct lsv_vio *io);
-	s32 (*flush)(struct lsv_vio *io);
+	s32 (*submit)(struct lsv_vio *vio);
+	s32 (*flush)(struct lsv_vio *vio);
 	void (*destroy)(struct lsv_vdev *vdev);
 };
 
@@ -116,7 +116,7 @@ s32 lsv_vdev_flush(struct lsv_vdev *vdev, struct bio *piece);
 /* buf must be directly mapped and the transfer must fit within one cell. */
 s32 lsv_vdev_io_sync(struct lsv_vdev *vdev, enum req_op op, sector_t vsector, void *buf, size_t len);
 
-void lsv_vio_complete(struct lsv_vio *io);
-s32 lsv_vdev_member_submit(struct lsv_vio *io, const struct lsv_vdev_target *t);
+void lsv_vio_complete(struct lsv_vio *vio);
+s32 lsv_vdev_member_submit(struct lsv_vio *vio, const struct lsv_vdev_target *t);
 
 #endif

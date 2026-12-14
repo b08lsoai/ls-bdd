@@ -20,7 +20,7 @@ struct lsv_raid1
 
 struct lsv_raid1_read
 {
-	struct lsv_vio io;
+	struct lsv_vio vio;
 	struct work_struct retry_work;
 	u32 next_index;
 };
@@ -28,42 +28,43 @@ struct lsv_raid1_read
 // Writes and flushes share per-member results
 struct lsv_raid1_write
 {
-	struct lsv_vio io;
+	struct lsv_vio vio;
 	u8 result[];
 };
 
-static void lsv_raid1_write_result(struct lsv_vio *io, u32 index, blk_status_t status)
+static void lsv_raid1_write_result(struct lsv_vio *vio, u32 index, blk_status_t status)
 {
-	struct lsv_raid1_write *write = container_of(io, struct lsv_raid1_write, io);
+	struct lsv_raid1_write *write = container_of(vio, struct lsv_raid1_write, vio);
 
 	write->result[index] = status == BLK_STS_OK ? LSV_RAID1_OK : LSV_RAID1_MISSED;
 }
 
-static void lsv_raid1_read_result(struct lsv_vio *io, u32 index, blk_status_t status)
+static void lsv_raid1_read_result(struct lsv_vio *vio, u32 index, blk_status_t status)
 {
-	struct lsv_raid1_read *read = container_of(io, struct lsv_raid1_read, io);
-	struct lsv_raid1 *raid1 = io->vdev->layout_priv;
+	struct lsv_raid1_read *read = container_of(vio, struct lsv_raid1_read, vio);
+	struct lsv_raid1 *raid1 = vio->vdev->layout_priv;
 
 	if (status == BLK_STS_OK)
 		return;
 
 	read->next_index = index + 1;
-	atomic_inc(&io->pending);
+	// Keep vio alive until the worker can allocate and submit the next clone
+	atomic_inc(&vio->pending);
 	if (!queue_work(raid1->retry_wq, &read->retry_work))
-		atomic_dec(&io->pending);
+		atomic_dec(&vio->pending);
 }
 
-static void lsv_raid1_finish_write(struct lsv_vio *io)
+static void lsv_raid1_finish_write(struct lsv_vio *vio)
 {
-	struct lsv_raid1_write *write = container_of(io, struct lsv_raid1_write, io);
-	struct lsv_vdev *vdev = io->vdev;
+	struct lsv_raid1_write *write = container_of(vio, struct lsv_raid1_write, vio);
+	struct lsv_vdev *vdev = vio->vdev;
 	struct lsv_raid1 *raid1 = vdev->layout_priv;
 	blk_status_t status = BLK_STS_IOERR;
 	unsigned long flags;
 	u32 i;
 
 	// Preserve the submission error when no clone was submitted
-	if (io->status != BLK_STS_OK)
+	if (vio->status != BLK_STS_OK)
 		return;
 
 	spin_lock_irqsave(&raid1->lock, flags);
@@ -75,7 +76,7 @@ static void lsv_raid1_finish_write(struct lsv_vio *io)
 			status = BLK_STS_OK;
 	}
 	spin_unlock_irqrestore(&raid1->lock, flags);
-	io->status = status;
+	vio->status = status;
 }
 
 static u32 lsv_raid1_next_in_sync(struct lsv_vdev *vdev, u32 index)
@@ -129,38 +130,38 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 	return 0;
 }
 
-static s32 lsv_raid1_submit_read(struct lsv_vio *io, u32 start)
+static s32 lsv_raid1_submit_read(struct lsv_vio *vio, u32 start)
 {
 	struct lsv_vdev_target target;
-	u32 index = lsv_raid1_next_in_sync(io->vdev, start);
+	u32 index = lsv_raid1_next_in_sync(vio->vdev, start);
 
-	if (index >= io->vdev->nr_members)
+	if (index >= vio->vdev->nr_members)
 		return -EIO;
 
-	io->member_result = lsv_raid1_read_result;
+	vio->member_result = lsv_raid1_read_result;
 
-	target.member_sector = LSV_MEMBER_META_SECTORS + io->vsector;
-	target.member = &io->vdev->members[index];
-	return lsv_vdev_member_submit(io, &target);
+	target.member_sector = LSV_MEMBER_META_SECTORS + vio->vsector;
+	target.member = &vio->vdev->members[index];
+	return lsv_vdev_member_submit(vio, &target);
 }
 
 static void lsv_raid1_retry_read(struct work_struct *work)
 {
 	struct lsv_raid1_read *read = container_of(work, struct lsv_raid1_read, retry_work);
-	struct lsv_vio *io = &read->io;
+	struct lsv_vio *vio = &read->vio;
 	s32 rc;
 
-	rc = lsv_raid1_submit_read(io, read->next_index);
+	rc = lsv_raid1_submit_read(vio, read->next_index);
 	if (rc < 0)
-		io->status = errno_to_blk_status(rc);
+		vio->status = errno_to_blk_status(rc);
 
-	if (atomic_dec_and_test(&io->pending))
-		lsv_vio_complete(io);
+	if (atomic_dec_and_test(&vio->pending))
+		lsv_vio_complete(vio);
 }
 
 static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *io, sector_t member_sector)
 {
-	struct lsv_vdev *vdev = io->vdev;
+	struct lsv_vdev *vdev = vio->vdev;
 	bool submitted = false;
 	struct lsv_vdev_target target;
 	u32 i;
@@ -172,10 +173,10 @@ static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *io, sector_t member_secto
 	{
 		target.member = &vdev->members[i];
 
-		rc = lsv_vdev_member_submit(io, &target);
+		rc = lsv_vdev_member_submit(vio, &target);
 		if (rc < 0)
 		{
-			io->member_result(io, i, errno_to_blk_status(rc));
+			vio->member_result(vio, i, errno_to_blk_status(rc));
 			continue;
 		}
 
@@ -185,36 +186,36 @@ static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *io, sector_t member_secto
 	return submitted ? 0 : rc;
 }
 
-static s32 lsv_raid1_submit_write(struct lsv_vio *io)
+static s32 lsv_raid1_submit_write(struct lsv_vio *vio)
 {
-	io->member_result = lsv_raid1_write_result;
-	io->finish = lsv_raid1_finish_write;
+	vio->member_result = lsv_raid1_write_result;
+	vio->finish = lsv_raid1_finish_write;
 
-	return lsv_raid1_submit_to_mirrors(io, LSV_MEMBER_META_SECTORS + io->vsector);
+	return lsv_raid1_submit_to_mirrors(vio, LSV_MEMBER_META_SECTORS + vio->vsector);
 }
 
-static s32 lsv_raid1_submit(struct lsv_vio *io)
+static s32 lsv_raid1_submit(struct lsv_vio *vio)
 {
-	if (bio_op(io->bio) == REQ_OP_READ)
+	if (bio_op(vio->bio) == REQ_OP_READ)
 	{
-		struct lsv_raid1_read *read = container_of(io, struct lsv_raid1_read, io);
+		struct lsv_raid1_read *read = container_of(vio, struct lsv_raid1_read, vio);
 
 		INIT_WORK(&read->retry_work, lsv_raid1_retry_read);
-		return lsv_raid1_submit_read(io, 0);
+		return lsv_raid1_submit_read(vio, 0);
 	}
 
-	if (bio_op(io->bio) == REQ_OP_WRITE)
-		return lsv_raid1_submit_write(io);
+	if (bio_op(vio->bio) == REQ_OP_WRITE)
+		return lsv_raid1_submit_write(vio);
 
 	return -EOPNOTSUPP;
 }
 
-static s32 lsv_raid1_flush(struct lsv_vio *io)
+static s32 lsv_raid1_flush(struct lsv_vio *vio)
 {
-	io->member_result = lsv_raid1_write_result;
-	io->finish = lsv_raid1_finish_write;
+	vio->member_result = lsv_raid1_write_result;
+	vio->finish = lsv_raid1_finish_write;
 
-	return lsv_raid1_submit_to_mirrors(io, 0);
+	return lsv_raid1_submit_to_mirrors(vio, 0);
 }
 
 static void lsv_raid1_destroy(struct lsv_vdev *vdev)
