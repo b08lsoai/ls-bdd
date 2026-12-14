@@ -90,8 +90,9 @@ struct lsv_vdev
 
 	struct bio_set bio_set;
 
+	// Full allocation sizes, including lsv_vio and layout-specific state
 	size_t read_io_size;
-	size_t write_io_size; // Full size of a write or flush request, including lsv_vio
+	size_t write_io_size; // Also used for flush
 	void *layout_priv;
 };
 

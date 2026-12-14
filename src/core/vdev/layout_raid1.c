@@ -159,7 +159,13 @@ static void lsv_raid1_retry_read(struct work_struct *work)
 		lsv_vio_complete(vio);
 }
 
-static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *io, sector_t member_sector)
+/*
+ * Submit a write or flush to the in-sync mirrors. The caller sets both
+ * completion callbacks before calling this function. Report clone submission
+ * failures through member_result since those clones have no endio callback.
+ * Return zero if any clone was submitted, or a negative errno otherwise.
+ */
+static s32 lsv_raid1_submit_to_mirrors(struct lsv_vio *vio, sector_t member_sector)
 {
 	struct lsv_vdev *vdev = vio->vdev;
 	bool submitted = false;
