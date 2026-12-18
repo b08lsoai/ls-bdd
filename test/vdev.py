@@ -13,9 +13,12 @@ DM_NAME = "lsv-test-first"
 FIRST = f"/dev/mapper/{DM_NAME}"
 SECOND = "/dev/ram1"
 
-# Both RAM disks hold 13 data cells. Expose only 9 on the first one.
+# Device Mapper counts 512-byte sectors. Limit the first disk to metadata
+# plus 9 data cells, leaving all 13 data cells available on the second disk.
 SECTORS = (META + 9 * CELL) // 512
+# Forward the entire range to /dev/ram0 starting at sector 0.
 HEALTHY = f"0 {SECTORS} linear /dev/ram0 0"
+# Return an I/O error for every request in the same range.
 FAILED = f"0 {SECTORS} error"
 
 
@@ -41,6 +44,7 @@ def read(path, count, start=0):
 
 
 def map_first(table):
+    """Switch the first disk between normal operation and failure while the array is online."""
     ctl.run(["dmsetup", "reload", DM_NAME, "--table", table])
     ctl.run(["dmsetup", "resume", DM_NAME])
     ctl.run(["udevadm", "settle"])
@@ -48,6 +52,8 @@ def map_first(table):
 
 @dataclass(frozen=True)
 class ArraySpec(ctl.DeviceSpec):
+    """Extend lsvtest's device settings with a choice of layout and a two-cell RAID0 chunk."""
+
     layout: str = "linear"
 
     def attrs(self):
@@ -90,6 +96,7 @@ class VdevTests(unittest.TestCase):
                 self.fail(f"{path}, cell {start+i}: expected {label}, got {block[:8]!r}...")
 
     def check_layout(self, layout, data, first, second):
+        """Check array capacity, read back the data and verify its placement on both disks."""
         dev = self.create(layout)
         size = int(ctl.run(["blockdev", "--getsize64", str(dev)]).stdout)
         self.assertEqual(size, len(data) * CELL)
@@ -113,17 +120,14 @@ class VdevTests(unittest.TestCase):
     def test_raid1_read_retry(self):
         dev = self.create("raid1")
         write(dev, "A")
-        # Reads should reach the second disk only when the first one fails.
-        first = Path("/sys/block/ram0/stat")
-        second = Path("/sys/block/ram1/stat")
-        first_reads = int(first.read_text().split()[0])
-        second_reads = int(second.read_text().split()[0])
+        # Change only the second disk's copy to B. Reading A first and B after
+        # the first disk fails shows that RAID1 retries the read on the second disk.
+        write(SECOND, "B", start=META // CELL)
         self.check_data(dev, "A")
-        self.assertGreater(int(first.read_text().split()[0]), first_reads)
-        self.assertEqual(int(second.read_text().split()[0]), second_reads)
         map_first(FAILED)
+        self.check_data(dev, "B")
+        map_first(HEALTHY)
         self.check_data(dev, "A")
-        self.assertGreater(int(second.read_text().split()[0]), second_reads)
 
     def test_raid1_missed_write(self):
         dev = self.create("raid1")
