@@ -23,7 +23,8 @@
  *	echo ht		  > /sys/kernel/config/lsv/lsv0/index_ds
  *	echo raid0		  > /sys/kernel/config/lsv/lsv0/layout
  *	echo 4096	  > /sys/kernel/config/lsv/lsv0/cell_size
-  *	echo 8192	  > /sys/kernel/config/lsv/lsv0/chunk_size
+ *	echo 8192	  > /sys/kernel/config/lsv/lsv0/chunk_size
+ *	echo linear	  > /sys/kernel/config/lsv/lsv0/space_layout
  *	echo 2097152	  > /sys/kernel/config/lsv/lsv0/segment_size
  *	echo 1		  > /sys/kernel/config/lsv/lsv0/dedup
  *	echo 1		  > /sys/kernel/config/lsv/lsv0/create_new
@@ -32,6 +33,11 @@
  * is instantiated by writing to create_new, once every attribute is set.
  * Attributes are immutable after that; rmdir tears the description down.
  */
+
+static const char * const lsv_space_layout_names[] = {
+	[LSV_SPACE_LINEAR]	= "linear",
+	[LSV_SPACE_SEGMENTED]	= "segmented",
+};
 
 static inline struct lsv_cfg_dev *to_lsv_cfg_dev(struct config_item *item)
 {
@@ -192,7 +198,8 @@ static ssize_t lsv_cfg_dev_index_ds_show(struct config_item *item, char *page)
 static ssize_t lsv_cfg_dev_index_ds_store(struct config_item *item, const char *page, size_t count)
 {
 	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
-	char buf[LSV_CTL_MAX_DS_NAME_LEN + 1];
+	char buf[LSV_CTL_MAX_DS_NAME_LEN + 2];
+	ssize_t rc;
 	char *name;
 
 	if (!count || count >= sizeof(buf))
@@ -207,7 +214,8 @@ static ssize_t lsv_cfg_dev_index_ds_store(struct config_item *item, const char *
 		return -EINVAL;
 	}
 
-	return lsv_cfg_store_str(cfg, cfg->index_ds, sizeof(cfg->index_ds), name, strlen(name));
+	rc = lsv_cfg_store_str(cfg, cfg->index_ds, sizeof(cfg->index_ds), name, strlen(name));
+	return rc < 0 ? rc : (ssize_t)count;
 }
 CONFIGFS_ATTR(lsv_cfg_dev_, index_ds);
 
@@ -226,7 +234,8 @@ static ssize_t lsv_cfg_dev_layout_show(struct config_item *item, char *page)
 static ssize_t lsv_cfg_dev_layout_store(struct config_item *item, const char *page, size_t count)
 {
 	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
-	char buf[LSV_CTL_MAX_LAYOUT_NAME_LEN + 1];
+	char buf[LSV_CTL_MAX_LAYOUT_NAME_LEN + 2];
+	ssize_t rc;
 	char *name;
 
 	if (!count || count >= sizeof(buf))
@@ -241,42 +250,46 @@ static ssize_t lsv_cfg_dev_layout_store(struct config_item *item, const char *pa
 		return -EINVAL;
 	}
 
-	return lsv_cfg_store_str(cfg, cfg->layout, sizeof(cfg->layout), name, strlen(name));
+	rc = lsv_cfg_store_str(cfg, cfg->layout, sizeof(cfg->layout), name, strlen(name));
+	return rc < 0 ? rc : (ssize_t)count;
 }
 CONFIGFS_ATTR(lsv_cfg_dev_, layout);
 
-static ssize_t lsv_cfg_dev_segment_size_show(struct config_item *item, char *page)
+static ssize_t lsv_cfg_dev_space_layout_show(struct config_item *item, char *page)
 {
 	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
 	ssize_t len;
 
 	mutex_lock(&cfg->lock);
-	len = snprintf(page, PAGE_SIZE, "%llu\n", cfg->segment_size);
+	len = sysfs_emit(page, "%s\n", lsv_space_layout_names[cfg->space_layout]);
 	mutex_unlock(&cfg->lock);
 
 	return len;
 }
 
-static ssize_t lsv_cfg_dev_segment_size_store(struct config_item *item, const char *page, size_t count)
+static ssize_t lsv_cfg_dev_space_layout_store(struct config_item *item, const char *page, size_t count)
 {
 	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
 	ssize_t rc = count;
-	u64 value;
+	int layout;
 
-	if (kstrtou64(page, 0, &value) || !value)
+	layout = sysfs_match_string(lsv_space_layout_names, page);
+	if (layout < 0) {
+		pr_warn("lsv: unknown space layout '%.*s'\n", (int)count, page);
 		return -EINVAL;
+	}
 
 	mutex_lock(&cfg->lock);
 
 	if (cfg->created)
 		rc = -EBUSY;
 	else
-		cfg->segment_size = value;
+		cfg->space_layout = layout;
 
 	mutex_unlock(&cfg->lock);
 	return rc;
 }
-CONFIGFS_ATTR(lsv_cfg_dev_, segment_size);
+CONFIGFS_ATTR(lsv_cfg_dev_, space_layout);
 
 static ssize_t lsv_cfg_dev_cell_size_show(struct config_item *item, char *page)
 {
@@ -299,7 +312,8 @@ static ssize_t lsv_cfg_dev_cell_size_store(struct config_item *item, const char 
 	if (kstrtou32(page, 0, &value))
 		return -EINVAL;
 
-	if (value < LSV_CELL_SIZE_MIN || value > LSV_CELL_SIZE_MAX || !is_power_of_2(value) || (value & (SECTOR_SIZE - 1)))
+	if (value < LSV_CELL_SIZE_MIN || value > LSV_CELL_SIZE_MAX ||
+	    !is_power_of_2(value) || (value & (SECTOR_SIZE - 1)))
 		return -EINVAL;
 
 	mutex_lock(&cfg->lock);
@@ -313,6 +327,7 @@ static ssize_t lsv_cfg_dev_cell_size_store(struct config_item *item, const char 
 	return rc;
 }
 CONFIGFS_ATTR(lsv_cfg_dev_, cell_size);
+
 
 static ssize_t lsv_cfg_dev_chunk_size_show(struct config_item *item, char *page)
 {
@@ -349,6 +364,39 @@ static ssize_t lsv_cfg_dev_chunk_size_store(struct config_item *item, const char
 	return rc;
 }
 CONFIGFS_ATTR(lsv_cfg_dev_, chunk_size);
+
+static ssize_t lsv_cfg_dev_segment_size_show(struct config_item *item, char *page)
+{
+	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
+	ssize_t len;
+
+	mutex_lock(&cfg->lock);
+	len = snprintf(page, PAGE_SIZE, "%llu\n", cfg->segment_size);
+	mutex_unlock(&cfg->lock);
+
+	return len;
+}
+
+static ssize_t lsv_cfg_dev_segment_size_store(struct config_item *item, const char *page, size_t count)
+{
+	struct lsv_cfg_dev *cfg = to_lsv_cfg_dev(item);
+	ssize_t rc = count;
+	u64 value;
+
+	if (kstrtou64(page, 0, &value) || !value)
+		return -EINVAL;
+
+	mutex_lock(&cfg->lock);
+
+	if (cfg->created)
+		rc = -EBUSY;
+	else
+		cfg->segment_size = value;
+
+	mutex_unlock(&cfg->lock);
+	return rc;
+}
+CONFIGFS_ATTR(lsv_cfg_dev_, segment_size);
 
 static ssize_t lsv_cfg_dev_dedup_show(struct config_item *item, char *page)
 {
@@ -443,6 +491,7 @@ static ssize_t lsv_cfg_dev_create_new_store(struct config_item *item, const char
 	params.layout = cfg->layout;
 	params.cell_size = cfg->cell_size;
 	params.chunk_size = cfg->chunk_size;
+	params.space_layout = cfg->space_layout;
 	params.segment_size = cfg->segment_size;
 	params.dedup = cfg->dedup;
 
@@ -463,6 +512,7 @@ static struct configfs_attribute *lsv_cfg_dev_attrs[] = {
 	&lsv_cfg_dev_attr_back_paths,
 	&lsv_cfg_dev_attr_index_ds,
 	&lsv_cfg_dev_attr_layout,
+	&lsv_cfg_dev_attr_space_layout,
 	&lsv_cfg_dev_attr_cell_size,
 	&lsv_cfg_dev_attr_chunk_size,
 	&lsv_cfg_dev_attr_segment_size,

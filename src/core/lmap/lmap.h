@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/xarray.h>
 
+#include "lfbm.h"
 #include "utils/ds_control.h"
 
 #define LSV_CELL_SIZE_MIN 512
@@ -35,6 +36,29 @@ struct lsv_cell {
 	struct lsv_pblk __rcu *pblk;
 };
 
+/* How physical cells are laid out on the backing device. */
+enum lsv_space_layout {
+	LSV_SPACE_LINEAR,
+	LSV_SPACE_SEGMENTED,
+};
+
+/* What the device hands lmap to build it from, as configured. */
+struct lsv_lmap_params {
+	char index_ds[LSV_DS_NAME_LEN + 1];
+	u32 cell_size;
+	enum lsv_space_layout space_layout;
+	u64 segment_size;
+
+	sector_t back_cap_sectors;
+};
+
+struct lsv_lmap_pos {
+	u64 lba; /* logical cell number */
+	u32 offset; /* sector inside that cell */
+	u32 sectors; /* sectors left until the end of the cell */
+};
+
+
 struct lsv_lmap {
 	struct lsv_ds index;
 	char ds_type[LSV_DS_NAME_LEN];
@@ -42,23 +66,21 @@ struct lsv_lmap {
 	u32 cell_size; /* bytes */
 	u32 cell_sectors;
 	u8 cell_sect_shift; /* log2(cell_sectors), a shift over sector numbers */
-
-	u64 segment_size;
-
-	atomic64_t next_pba; /* physical cell numbers, monotonic for now */
 	u64 capacity_cells;
 
-	/* Every live pblk by its pba: teardown walks it, GC will need it as the reverse map. */
-	struct xarray pblks;
+	u64 segment_size;
+	/* TODO(maksim):  array of segments */
 
-	struct bio_set bio_set;
+	struct xarray pblk_pba_map; /* Every live pblk by its pba */
+	struct lfbm pba_bitmap; /* Taken cells of the linear layout */
+
+	struct lsv_lmap_params params;
 };
 
 s32 lsv_lmap_engine_init(void);
 void lsv_lmap_engine_deinit(void);
 
-s32 lsv_lmap_init(struct lsv_lmap *lmap, const char *ds_type, u32 cell_size, u64 segment_size,
-		  sector_t backing_sectors);
+s32 lsv_lmap_init(struct lsv_lmap *lmap);
 void lsv_lmap_deinit(struct lsv_lmap *lmap);
 
 struct lsv_pblk *lsv_pblk_alloc(struct lsv_lmap *lmap);
@@ -68,12 +90,6 @@ s32 lsv_lmap_bind(struct lsv_lmap *lmap, u64 lba, struct lsv_pblk *pblk);
 bool lsv_lmap_lookup_pba(struct lsv_lmap *lmap, u64 lba, u64 *pba);
 
 /* Where a sector lands inside the cell grid. */
-struct lsv_lmap_pos {
-	u64 lba; /* logical cell number */
-	u32 offset; /* sector inside that cell */
-	u32 sectors; /* sectors left until the end of the cell */
-};
-
 static inline void lsv_lmap_locate(const struct lsv_lmap *lmap, sector_t sector, struct lsv_lmap_pos *pos)
 {
 	pos->lba = sector >> lmap->cell_sect_shift;
@@ -88,6 +104,16 @@ static inline void lsv_lmap_locate(const struct lsv_lmap *lmap, sector_t sector,
 static inline sector_t lsv_lmap_data_sector(const struct lsv_lmap *lmap, u64 pba)
 {
 	return (pba << lmap->cell_sect_shift);
+}
+
+static inline enum lsv_space_layout lsv_lmap_is_linear(const struct lsv_lmap *lmap)
+{
+	return lmap->params.space_layout == LSV_SPACE_LINEAR;
+}
+
+static inline enum lsv_space_layout lsv_lmap_is_segmented(const struct lsv_lmap *lmap)
+{
+	return lmap->params.space_layout == LSV_SPACE_SEGMENTED;
 }
 
 #endif

@@ -63,6 +63,34 @@ static void lsv_dev_del_disk(struct lsv_dev *dev)
 	dev->front.disk = NULL;
 }
 
+static s32 lsv_dev_lmap_init(struct lsv_dev *dev, const struct lsv_dev_params *params)
+{
+	struct lsv_lmap_params *lp = &dev->lmap.params;
+
+	if (strscpy(lp->index_ds, params->index_ds, sizeof(lp->index_ds)) < 0)
+		return -ENAMETOOLONG;
+
+	lp->cell_size = params->cell_size;
+	lp->space_layout = params->space_layout;
+	lp->segment_size = params->segment_size;
+	lp->back_cap_sectors = lsv_vdev_capacity_sectors(dev->vdev);
+
+	return lsv_lmap_init(&dev->lmap);
+}
+
+static s32 lsv_dev_dedup_init(struct lsv_dev *dev)
+{
+	dev->dedup = lsv_dedup_create(&dev->lmap, dev->vdev);
+	if (IS_ERR(dev->dedup)) {
+		s32 rc = PTR_ERR(dev->dedup);
+
+		dev->dedup = NULL;
+		return rc;
+	}
+
+	return 0;
+}
+
 s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 {
 	struct lsv_dev *dev;
@@ -90,23 +118,23 @@ s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 	if (rc)
 		goto free_dev;
 
-	rc = lsv_lmap_init(&dev->lmap, params->index_ds, params->cell_size, params->segment_size,
-					   lsv_vdev_capacity_sectors(dev->vdev));
+	rc = lsv_dev_lmap_init(dev, params);
 	if (rc)
 		goto destroy_vdev;
 
 	if (params->dedup) {
-		dev->dedup = lsv_dedup_create(&dev->lmap, dev->vdev);
-		if (IS_ERR(dev->dedup)) {
-			rc = PTR_ERR(dev->dedup);
-			dev->dedup = NULL;
+		rc = lsv_dev_dedup_init(dev);
+		if (rc)
 			goto deinit_lmap;
-		}
 	}
+
+	rc = lsv_bio_init(dev);
+	if (rc)
+		goto destroy_dedup;
 
 	rc = lsv_dev_add_disk(dev);
 	if (rc)
-		goto destroy_dedup;
+		goto deinit_bio;
 
 	mutex_lock(&g_mng->lock);
 	list_add_tail(&dev->node, &g_mng->dev_list);
@@ -125,6 +153,8 @@ s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 
 	return 0;
 
+deinit_bio:
+	lsv_bio_deinit(dev);
 destroy_dedup:
 	lsv_dedup_destroy(dev->dedup);
 deinit_lmap:
@@ -148,6 +178,7 @@ void lsv_dev_destroy(struct lsv_dev *dev)
 	lsv_dev_del_disk(dev);
 	/* Before lmap: pending verifies still hold pblks and bios of this device. */
 	lsv_dedup_destroy(dev->dedup);
+	lsv_bio_deinit(dev);
 	lsv_lmap_deinit(&dev->lmap);
 	lsv_vdev_destroy(dev->vdev);
 

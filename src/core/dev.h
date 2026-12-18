@@ -3,6 +3,7 @@
 #ifndef LSV_CORE_DEV_H
 #define LSV_CORE_DEV_H
 
+#include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/list.h>
 
@@ -32,6 +33,7 @@ struct lsv_dev_params {
 	const char *index_ds;
 	u32 chunk_size;
 	u32 cell_size;
+	enum lsv_space_layout space_layout;
 	u64 segment_size;
 	bool dedup;
 };
@@ -42,6 +44,9 @@ struct lsv_dev {
 
 	struct lsv_lmap lmap;
 	struct lsv_dedup *dedup; /* NULL when dedup is off */
+
+	/* Clones and splits of this device; every clone carries its lsv_bio_req in front. */
+	struct bio_set bio_set;
 
 	struct list_head node; /* node in the module wide device list */
 };

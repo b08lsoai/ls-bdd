@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/blkdev.h>
+#include <linux/bug.h>
 #include <linux/err.h>
 #include <linux/log2.h>
 #include <linux/slab.h>
@@ -8,6 +9,10 @@
 
 #include "core/dedup/dedup.h"
 #include "core/lmap/lmap.h"
+
+#define LSV_DEF_CELL_SIZE 4096
+#define LSV_DEF_SEGMENT_SIZE (1 * 1024 * 1024)
+#define LSV_DEF_BACK_CAP_SECTORS 0
 
 /*
  * Module wide state of the mapping layer: the node caches every index
@@ -78,15 +83,38 @@ void lsv_lmap_engine_deinit(void)
 	kfree(mng);
 
 	kmem_cache_destroy(cache->cell_cachep);
-	/* Waits for the pblks still queued by kfree_rcu(). */
+	/* Waits for the pblk_pba_map still queued by kfree_rcu(). */
 	kmem_cache_destroy(engine->pblk_cachep);
 
 	g_lmap_engine = NULL;
 	kfree(engine);
 }
 
-static s32 lsv_lmap_setup_geometry(struct lsv_lmap *lmap, u32 cell_size, sector_t backing_sectors)
+static void lsv_lmap_validate_params(struct lsv_lmap *lmap)
 {
+	if (!lmap->params.cell_size)
+		lmap->params.cell_size = LSV_DEF_CELL_SIZE;
+
+	/* No default for the layout: 0 is LSV_SPACE_LINEAR, a valid choice of its own. */
+
+	if (!lmap->params.segment_size)
+		lmap->params.segment_size = LSV_DEF_SEGMENT_SIZE;
+
+	if (!lmap->params.back_cap_sectors)
+		lmap->params.back_cap_sectors = LSV_DEF_BACK_CAP_SECTORS;
+
+}
+
+static s32 lsv_lmap_setup_geometry(struct lsv_lmap *lmap)
+{
+	u32 cell_size;
+	sector_t backing_sectors;
+
+	lsv_lmap_validate_params(lmap);
+
+	cell_size = lmap->params.cell_size;
+	backing_sectors = lmap->params.back_cap_sectors;
+
 	if (cell_size < LSV_CELL_SIZE_MIN || cell_size > LSV_CELL_SIZE_MAX)
 		return -EINVAL;
 
@@ -101,44 +129,45 @@ static s32 lsv_lmap_setup_geometry(struct lsv_lmap *lmap, u32 cell_size, sector_
 	if (!lmap->capacity_cells)
 		return -ENOSPC;
 
-	atomic64_set(&lmap->next_pba, 0);
+	lmap->segment_size = lmap->params.segment_size;
 
 	return 0;
 }
 
-s32 lsv_lmap_init(struct lsv_lmap *lmap, const char *ds_type, u32 cell_size, u64 segment_size,
-		  sector_t backing_sectors)
+s32 lsv_lmap_init(struct lsv_lmap *lmap)
 {
 	s32 rc;
 
-	if (strscpy(lmap->ds_type, ds_type, sizeof(lmap->ds_type)) < 0)
+	if (strscpy(lmap->ds_type, lmap->params.index_ds, sizeof(lmap->ds_type)) < 0)
 		return -ENAMETOOLONG;
 
-	rc = lsv_lmap_setup_geometry(lmap, cell_size, backing_sectors);
+	rc = lsv_lmap_setup_geometry(lmap);
 	if (rc)
 		return rc;
 
-	lmap->segment_size = segment_size;
-	xa_init(&lmap->pblks);
+	xa_init(&lmap->pblk_pba_map);
 
-	rc = bioset_init(&lmap->bio_set, BIO_POOL_SIZE, 0, BIOSET_NEED_BVECS);
-	if (rc)
-		return rc;
+	/* Only the linear layout tracks free cells one by one. */
+	if (lsv_lmap_is_linear(lmap)) {
+		rc = lfbm_init(&lmap->pba_bitmap, lmap->capacity_cells);
+		if (rc)
+			return rc;
+	}
 
-	rc = lsv_ds_init(&lmap->index, lmap->ds_type, g_lmap_engine->map_cache.entry_cache_mng);
+	rc = lsv_ds_init(&lmap->index, lmap->ds_type, g_lmap_engine->map_cache.entry_cache_mng, lmap->capacity_cells);
 	if (rc)
-		goto bioset_err;
+		goto destroy_bitmap;
 
 	return 0;
 
-bioset_err:
-	bioset_exit(&lmap->bio_set);
+destroy_bitmap:
+	lfbm_destroy(&lmap->pba_bitmap);
 	return rc;
 }
 
 /*
  * The device is quiesced by now, so nothing races with this. Every pblk still
- * referenced by a cell is in |pblks|; they are freed directly, without going
+ * referenced by a cell is in |pblk_pba_map|; they are freed directly, without going
  * through lsv_pblk_put(): the dedup entries pointing at them are already gone.
  */
 void lsv_lmap_deinit(struct lsv_lmap *lmap)
@@ -148,26 +177,50 @@ void lsv_lmap_deinit(struct lsv_lmap *lmap)
 
 	lsv_ds_free(&lmap->index, &g_lmap_engine->map_cache);
 
-	xa_for_each(&lmap->pblks, pba, pblk)
+	xa_for_each(&lmap->pblk_pba_map, pba, pblk)
 		kmem_cache_free(g_lmap_engine->pblk_cachep, pblk);
-	xa_destroy(&lmap->pblks);
+	xa_destroy(&lmap->pblk_pba_map);
+	lfbm_destroy(&lmap->pba_bitmap);
+}
 
-	bioset_exit(&lmap->bio_set);
+/*
+ * The lowest free cell: the linear layout fills the gaps the dead ones left.
+ * Bounded by the capacity, so a full device is -ENOSPC from the bitmap itself.
+ * It neither locks nor allocates, which is what the write path wants.
+ */
+static s64 lsv_lmap_linear_next_pba_get(struct lsv_lmap *lmap)
+{
+	return lfbm_find_and_set_bit(&lmap->pba_bitmap);
+}
+
+static s64 __maybe_unused lsv_lmap_segmented_next_pba_get(struct lsv_lmap *lmap)
+{
+	/* TODO(maksim): add segment model pba allocation */
+	return -EOPNOTSUPP;
 }
 
 static s32 lsv_lmap_alloc_pba(struct lsv_lmap *lmap, u64 *pba)
 {
-	s64 allocated;
+	s64 rc;
 
-	allocated = atomic64_fetch_add(1, &lmap->next_pba);
-	if (allocated < 0 || (u64)allocated >= lmap->capacity_cells) {
-		atomic64_dec(&lmap->next_pba);
-		return -ENOSPC;
-	}
+	if (lsv_lmap_is_linear(lmap))
+		rc = lsv_lmap_linear_next_pba_get(lmap);
+	else
+		rc = lsv_lmap_segmented_next_pba_get(lmap);
 
-	*pba = allocated;
+	if (rc < 0)
+		return rc;
+
+	*pba = rc;
 
 	return 0;
+}
+
+/* Gives the cell back for reuse. Only the linear layout tracks free cells one by one. */
+static void lsv_lmap_free_pba(struct lsv_lmap *lmap, u64 pba)
+{
+	if (lsv_lmap_is_linear(lmap))
+		WARN_ON_ONCE(!lfbm_test_and_clear_bit(&lmap->pba_bitmap, pba));
 }
 
 /*
@@ -177,28 +230,30 @@ static s32 lsv_lmap_alloc_pba(struct lsv_lmap *lmap, u64 *pba)
 struct lsv_pblk *lsv_pblk_alloc(struct lsv_lmap *lmap)
 {
 	struct lsv_pblk *pblk;
-	u64 pba;
 	s32 rc;
-
-	rc = lsv_lmap_alloc_pba(lmap, &pba);
-	if (rc)
-		return ERR_PTR(rc);
 
 	pblk = kmem_cache_alloc(g_lmap_engine->pblk_cachep, GFP_NOIO);
 	if (!pblk)
 		return ERR_PTR(-ENOMEM);
 
-	pblk->pba = pba;
 	refcount_set(&pblk->ref, 1);
 	pblk->de = NULL;
 
-	rc = xa_err(xa_store(&lmap->pblks, pba, pblk, GFP_NOIO));
-	if (rc) {
-		kmem_cache_free(g_lmap_engine->pblk_cachep, pblk);
-		return ERR_PTR(rc);
-	}
+	rc = lsv_lmap_alloc_pba(lmap, &pblk->pba);
+	if (rc)
+		goto free_pblk;
+
+	rc = xa_err(xa_store(&lmap->pblk_pba_map, pblk->pba, pblk, GFP_NOIO));
+	if (rc)
+		goto free_pba;
 
 	return pblk;
+
+free_pba:
+	lsv_lmap_free_pba(lmap, pblk->pba);
+free_pblk:
+	kmem_cache_free(g_lmap_engine->pblk_cachep, pblk);
+	return ERR_PTR(rc);
 }
 
 void lsv_pblk_put(struct lsv_lmap *lmap, struct lsv_pblk *pblk)
@@ -215,12 +270,18 @@ void lsv_pblk_put(struct lsv_lmap *lmap, struct lsv_pblk *pblk)
 	 *	atomic_inc(&lmap->segs[pblk->pba / cells_per_segment].dead);
 	 */
 
-	xa_erase(&lmap->pblks, pblk->pba);
+	xa_erase(&lmap->pblk_pba_map, pblk->pba);
+	/*
+	 * TODO: the cell may be handed out again at once, while a reader that got
+	 * this pba from lsv_lmap_lookup_pba() or a dedup verify still has its read
+	 * in flight, and then reads the new data. Needs a count of reads in flight
+	 * (per pblk here, per segment in the segmented layout), see the GC design.
+	 */
+	lsv_lmap_free_pba(lmap, pblk->pba);
 	kfree_rcu(pblk, rcu);
 }
 
-/*
- * Points |lba| at |pblk|, consuming the reference the caller holds on it.  */
+/* Points |lba| at |pblk|, consuming the reference the caller holds on it.  */
 s32 lsv_lmap_bind(struct lsv_lmap *lmap, u64 lba, struct lsv_pblk *pblk)
 {
 	struct lsv_lmap_cache *cache = &g_lmap_engine->map_cache;

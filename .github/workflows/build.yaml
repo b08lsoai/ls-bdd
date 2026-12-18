@@ -2,6 +2,8 @@ name: Kernel module build
 
 on:
   push:
+    branches:
+      - main
   workflow_dispatch:
   pull_request:
 
@@ -28,6 +30,8 @@ jobs:
           echo "KERNEL_SOURCE_PATH=$HOME/kernel/linux-$KERNEL_VERSION" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Install build prerequisites
         run: |
