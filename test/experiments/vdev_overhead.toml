@@ -1,0 +1,30 @@
+# Compare main with a single-member linear vdev on the same RAM disk.
+name = "vdev_overhead_15s"
+
+[device]
+backing = "brd"
+backing_size_gib = 2
+cell_size = 4096
+ds = "bt"
+dedup = false
+
+[matrix]
+rw = ["randread", "randwrite"]
+bs = ["4k", "16k", "64k"] # 1, 4 and 16 cells
+
+[fio]
+ioengine = "io_uring"
+numjobs = 1
+iodepth = 1
+runtime = 15
+# Override the default write budget so runtime limits the run.
+extra = { io_size = "64G" }
+
+[run]
+repeats = 5
+region = 0.25
+precondition = "always"
+baseline = false
+
+[tags]
+variant = "vdev"
