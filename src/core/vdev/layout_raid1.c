@@ -111,7 +111,7 @@ static s32 lsv_raid1_geometry(struct lsv_vdev *vdev)
 		return -ENOMEM;
 	}
 
-	raid1->retry_wq = alloc_workqueue("lsv_raid1_retry", WQ_MEM_RECLAIM, 0);
+	raid1->retry_wq = alloc_workqueue("lsv_raid1_retry", WQ_MEM_RECLAIM | WQ_PERCPU, 0);
 	if (!raid1->retry_wq)
 	{
 		kfree(raid1);
