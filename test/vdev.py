@@ -1,5 +1,8 @@
 """Run in the test VM with lsv loaded: sudo python3 test/vdev.py."""
 
+import errno
+import mmap
+import os
 import subprocess
 import unittest
 from dataclasses import dataclass
@@ -43,24 +46,38 @@ def read(path, count, start=0):
     ])
 
 
-def map_first(table):
-    """Switch the first disk between normal operation and failure while the array is online."""
-    ctl.run(["dmsetup", "reload", DM_NAME, "--table", table])
-    ctl.run(["dmsetup", "resume", DM_NAME])
+def direct_io(path, size, *, writing=False):
+    """Issue one aligned I/O so the test can check the exact errno from the kernel."""
+    mode = os.O_WRONLY if writing else os.O_RDONLY
+    fd = os.open(path, mode | os.O_DIRECT)
+    try:
+        with mmap.mmap(-1, size) as buf:
+            if writing:
+                return os.write(fd, buf)
+            return os.readv(fd, [buf])
+    finally:
+        os.close(fd)
+
+
+def map_member(table, name=DM_NAME):
+    """Switch a disk between normal operation and failure while the array is online."""
+    ctl.run(["dmsetup", "reload", name, "--table", table])
+    ctl.run(["dmsetup", "resume", name])
     ctl.run(["udevadm", "settle"])
 
 
 @dataclass(frozen=True)
 class ArraySpec(ctl.DeviceSpec):
-    """Extend lsvtest's device settings with a choice of layout and a two-cell RAID0 chunk."""
+    """Add the array layout and RAID0 chunk size to lsvtest settings."""
 
     layout: str = "linear"
+    chunk_size: int = 2 * CELL
 
     def attrs(self):
         attrs = super().attrs()
         attrs["layout"] = self.layout
         if self.layout == "raid0":
-            attrs["chunk_size"] = 2 * CELL
+            attrs["chunk_size"] = self.chunk_size
         return attrs
 
 
@@ -79,8 +96,9 @@ class VdevTests(unittest.TestCase):
         ctl.run(["dmsetup", "create", DM_NAME, "--table", HEALTHY])
         self.addCleanup(ctl.run, ["dmsetup", "remove", "--retry", DM_NAME])
 
-    def create(self, layout):
-        spec = ArraySpec("lsvcheck", f"{FIRST} {SECOND}", "bt", cell_size=CELL, layout=layout)
+    def create(self, layout, members=f"{FIRST} {SECOND}", chunk_size=2 * CELL):
+        spec = ArraySpec("lsvcheck", members, "bt", cell_size=CELL,
+                         layout=layout, chunk_size=chunk_size)
         dev = ctl.Device(spec)
         dev.create(timeout=0)
         self.addCleanup(dev.destroy)
@@ -106,6 +124,20 @@ class VdevTests(unittest.TestCase):
         self.check_data("/dev/ram0", first, META // CELL)
         self.check_data(SECOND, second, META // CELL)
 
+    def test_invalid_geometry(self):
+        for layout, members, chunk in [
+            ("linear", f"{FIRST} {FIRST}", 0),  # duplicate member
+            ("raid1", FIRST, 0),
+            ("raid0", FIRST, 2 * CELL),
+            ("raid0", f"{FIRST} {SECOND}", 0),
+            ("raid0", f"{FIRST} {SECOND}", CELL + 512),  # not a whole number of cells
+        ]:
+            with self.subTest(layout=layout, members=members, chunk=chunk):
+                with self.assertRaises(ctl.LsvError) as error:
+                    self.create(layout, members, chunk)
+                self.assertIsInstance(error.exception.__cause__, OSError)
+                self.assertEqual(error.exception.__cause__.errno, errno.EINVAL)
+
     def test_linear(self):
         self.check_layout("linear", "ABCDEFGHIJKLMNOPQRSTUV", "ABCDEFGHI", "JKLMNOPQRSTUV")
 
@@ -113,6 +145,29 @@ class VdevTests(unittest.TestCase):
         # Four full chunks per member. The ninth cell on the smaller disk is unused.
         self.check_layout("raid0", "ABCDEFGHIJKLMNOP", "ABEFIJMN", "CDGHKLOP")
         self.check_data("/dev/ram0", "\0", META // CELL + 8)
+
+    def test_raid0_overwrite(self):
+        dev = self.create("raid0")
+        write(dev, "AB")
+        # Overwriting LBA 0 allocates PBA 2 on the second disk, freeing PBA 0.
+        write(dev, "C", start=0)
+        self.check_data(dev, "CB")
+        # The next write reuses PBA 0 on the first disk.
+        write(dev, "D", start=2)
+        self.check_data(dev, "CBD")
+        self.check_data("/dev/ram0", "DB", META // CELL)
+        self.check_data(SECOND, "C", META // CELL)
+
+    def test_raid0_split_read_error(self):
+        dev = self.create("raid0")
+        write(dev, "ABCD")
+        self.assertEqual(direct_io(dev, 4 * CELL), 4 * CELL)
+        map_member(FAILED)
+        # AB fail but CD still succeed. The whole 16 KiB read must report EIO.
+        self.check_data(dev, "CD", start=2)
+        with self.assertRaises(OSError) as error:
+            direct_io(dev, 4 * CELL)
+        self.assertEqual(error.exception.errno, errno.EIO)
 
     def test_raid1(self):
         self.check_layout("raid1", "ABCDEFGHI", "ABCDEFGHI", "ABCDEFGHI")
@@ -124,23 +179,41 @@ class VdevTests(unittest.TestCase):
         # the first disk fails shows that RAID1 retries the read on the second disk.
         write(SECOND, "B", start=META // CELL)
         self.check_data(dev, "A")
-        map_first(FAILED)
+        map_member(FAILED)
         self.check_data(dev, "B")
-        map_first(HEALTHY)
+        map_member(HEALTHY)
         self.check_data(dev, "A")
 
     def test_raid1_missed_write(self):
         dev = self.create("raid1")
         write(dev, "A")
-        map_first(FAILED)
+        map_member(FAILED)
         write(dev, "B", start=1)
-        map_first(HEALTHY)
+        map_member(HEALTHY)
         # The first disk is reachable again but still lacks B.
         self.check_data(dev, "AB")
         write(dev, "C", start=2)
         self.check_data(dev, "ABC")
         self.check_data("/dev/ram0", "A\0\0", META // CELL)
         self.check_data(SECOND, "ABC", META // CELL)
+
+    def test_raid1_no_good_mirror(self):
+        # Give the second mirror its own switchable mapping for this test.
+        name = "lsv-test-second"
+        table = f"0 {SECTORS} linear {SECOND} 0"
+        ctl.run(["dmsetup", "create", name, "--table", table])
+        self.addCleanup(ctl.run, ["dmsetup", "remove", "--retry", name])
+        dev = self.create("raid1", f"{FIRST} /dev/mapper/{name}")
+        write(dev, "A")
+        self.check_data(dev, "A")
+        map_member(FAILED)
+        map_member(FAILED, name)
+        with self.assertRaises(OSError) as error:
+            direct_io(dev, CELL)
+        self.assertEqual(error.exception.errno, errno.EIO)
+        with self.assertRaises(OSError) as error:
+            direct_io(dev, CELL, writing=True)
+        self.assertEqual(error.exception.errno, errno.EIO)
 
 
 if __name__ == "__main__":
