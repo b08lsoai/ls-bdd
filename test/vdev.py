@@ -15,6 +15,7 @@ META = 16 * 1024
 DM_NAME = "lsv-test-first"
 FIRST = f"/dev/mapper/{DM_NAME}"
 SECOND = "/dev/ram1"
+THIRD = "/dev/ram2"
 
 # Device Mapper counts 512-byte sectors. Limit the first disk to metadata
 # plus 9 data cells, leaving all 13 data cells available on the second disk.
@@ -90,7 +91,7 @@ class VdevTests(unittest.TestCase):
 
         # Only remove resources created by this test, in reverse order.
         size_kib = (META + 13 * CELL) // 1024
-        ctl.run(["modprobe", "--first-time", "brd", "rd_nr=2", f"rd_size={size_kib}"])
+        ctl.run(["modprobe", "--first-time", "brd", "rd_nr=3", f"rd_size={size_kib}"])
         self.addCleanup(ctl.run, ["modprobe", "-r", "brd"])
         ctl.run(["udevadm", "settle"])
         ctl.run(["dmsetup", "create", DM_NAME, "--table", HEALTHY])
@@ -141,10 +142,26 @@ class VdevTests(unittest.TestCase):
     def test_linear(self):
         self.check_layout("linear", "ABCDEFGHIJKLMNOPQRSTUV", "ABCDEFGHI", "JKLMNOPQRSTUV")
 
+    def test_linear_partial_cell(self):
+        # Half a cell after the ninth cell must not shift the start of disk B.
+        sectors = SECTORS + CELL // 2 // 512
+        map_member(f"0 {sectors} linear /dev/ram0 0")
+        self.check_layout("linear", "ABCDEFGHIJKLMNOPQRSTUV", "ABCDEFGHI", "JKLMNOPQRSTUV")
+        self.check_data("/dev/ram0", "\0", META // CELL + 9)
+
     def test_raid0(self):
         # Four full chunks per member. The ninth cell on the smaller disk is unused.
         self.check_layout("raid0", "ABCDEFGHIJKLMNOP", "ABEFIJMN", "CDGHKLOP")
         self.check_data("/dev/ram0", "\0", META // CELL + 8)
+
+    def test_raid0_three_members(self):
+        # Two complete stripes: after EF on the third disk, GH wraps to the first.
+        dev = self.create("raid0", f"{FIRST} {SECOND} {THIRD}")
+        write(dev, "ABCDEFGHIJKL")
+        self.check_data(dev, "ABCDEFGHIJKL")
+        self.check_data("/dev/ram0", "ABGH", META // CELL)
+        self.check_data(SECOND, "CDIJ", META // CELL)
+        self.check_data(THIRD, "EFKL", META // CELL)
 
     def test_raid0_overwrite(self):
         dev = self.create("raid0")
@@ -197,12 +214,25 @@ class VdevTests(unittest.TestCase):
         self.check_data("/dev/ram0", "A\0\0", META // CELL)
         self.check_data(SECOND, "ABC", META // CELL)
 
-    def test_raid1_no_good_mirror(self):
-        # Give the second mirror its own switchable mapping for this test.
+    def map_second(self):
+        """Give the second mirror a switchable mapping for read failures."""
         name = "lsv-test-second"
         table = f"0 {SECTORS} linear {SECOND} 0"
         ctl.run(["dmsetup", "create", name, "--table", table])
         self.addCleanup(ctl.run, ["dmsetup", "remove", "--retry", name])
+        return name
+
+    def test_raid1_retry_twice(self):
+        name = self.map_second()
+        dev = self.create("raid1", f"{FIRST} /dev/mapper/{name} {THIRD}")
+        write(dev, "A")
+        # Only the third mirror can serve this read.
+        map_member(FAILED)
+        map_member(FAILED, name)
+        self.check_data(dev, "A")
+
+    def test_raid1_no_good_mirror(self):
+        name = self.map_second()
         dev = self.create("raid1", f"{FIRST} /dev/mapper/{name}")
         write(dev, "A")
         self.check_data(dev, "A")
