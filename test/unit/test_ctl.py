@@ -34,13 +34,14 @@ def test_create_writes_attrs_then_create_new(roots, monkeypatch):
     dev.create(timeout=0)
 
     assert written == [
-        ("backing_path", "/dev/ram0"),
+        ("back_paths", "/dev/ram0"),
+        ("layout", "linear"),
         ("index_ds", "ht"),
         ("cell_size", 8192),
         ("dedup", 1),
         ("create_new", 1),
     ]
-    assert (dev.item / "backing_path").read_text() == "/dev/ram0\n"
+    assert (dev.item / "back_paths").read_text() == "/dev/ram0\n"
     assert dev.created
 
 

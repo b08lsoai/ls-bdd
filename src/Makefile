@@ -74,7 +74,8 @@ ins:
 # Creates /dev/$(NAME) on top of /dev/$(BD), see ctl/configfs.c for the protocol.
 create:
 	mkdir $(CFS)/$(NAME)
-	echo /dev/$(BD) > $(CFS)/$(NAME)/backing_path
+	echo /dev/$(BD) > $(CFS)/$(NAME)/back_paths
+	echo linear > $(CFS)/$(NAME)/layout
 	echo $(DS) > $(CFS)/$(NAME)/index_ds
 	echo $(CS) > $(CFS)/$(NAME)/cell_size && echo $(DEDUP) > $(CFS)/$(NAME)/dedup
 	echo 1 > $(CFS)/$(NAME)/create_new

@@ -14,39 +14,6 @@
 
 static DEFINE_IDA(lsv_minor_ida);
 
-static s32 lsv_dev_open_back(struct lsv_dev *dev, const char *path)
-{
-	struct file *bd_file;
-
-	dev->back.path = kstrdup(path, GFP_KERNEL);
-	if (!dev->back.path)
-		return -ENOMEM;
-
-	bd_file = bdev_file_open_by_path(path, BLK_OPEN_READ | BLK_OPEN_WRITE, NULL, NULL);
-	if (IS_ERR(bd_file)) {
-		kfree(dev->back.path);
-		dev->back.path = NULL;
-		return PTR_ERR(bd_file);
-	}
-
-	dev->back.bd_file = bd_file;
-	dev->back.bd = file_bdev(bd_file);
-
-	return 0;
-}
-
-static void lsv_dev_close_back(struct lsv_dev *dev)
-{
-	if (dev->back.bd_file) {
-		fput(dev->back.bd_file);
-		dev->back.bd_file = NULL;
-		dev->back.bd = NULL;
-	}
-
-	kfree(dev->back.path);
-	dev->back.path = NULL;
-}
-
 static s32 lsv_dev_add_disk(struct lsv_dev *dev)
 {
 	struct gendisk *disk;
@@ -70,7 +37,7 @@ static s32 lsv_dev_add_disk(struct lsv_dev *dev)
 	disk->private_data = dev;
 	strscpy(disk->disk_name, dev->front.name, sizeof(disk->disk_name));
 
-	set_capacity(disk, get_capacity(dev->back.bd->bd_disk));
+	set_capacity(disk, lsv_vdev_capacity_sectors(dev->vdev));
 
 	rc = add_disk(disk);
 	if (rc) {
@@ -106,14 +73,14 @@ static s32 lsv_dev_lmap_init(struct lsv_dev *dev, const struct lsv_dev_params *p
 	lp->cell_size = params->cell_size;
 	lp->space_layout = params->space_layout;
 	lp->segment_size = params->segment_size;
-	lp->back_cap_sectors = get_capacity(dev->back.bd->bd_disk);
+	lp->back_cap_sectors = lsv_vdev_capacity_sectors(dev->vdev);
 
 	return lsv_lmap_init(&dev->lmap);
 }
 
 static s32 lsv_dev_dedup_init(struct lsv_dev *dev)
 {
-	dev->dedup = lsv_dedup_create(&dev->lmap, dev->back.bd);
+	dev->dedup = lsv_dedup_create(&dev->lmap, dev->vdev);
 	if (IS_ERR(dev->dedup)) {
 		s32 rc = PTR_ERR(dev->dedup);
 
@@ -127,6 +94,7 @@ static s32 lsv_dev_dedup_init(struct lsv_dev *dev)
 s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 {
 	struct lsv_dev *dev;
+	u32 i;
 	s32 rc;
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
@@ -138,13 +106,21 @@ s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 		goto free_dev;
 	}
 
-	rc = lsv_dev_open_back(dev, params->back_path);
+	struct lsv_vdev_params vparams = {
+		.ops = lsv_layout_lookup(params->layout),
+		.paths = params->back_paths,
+		.nr_members = params->nr_members,
+		.cell_sectors = params->cell_size >> SECTOR_SHIFT,
+		.chunk_sectors = params->chunk_size >> SECTOR_SHIFT,
+	};
+
+	rc = lsv_vdev_create(&vparams, &dev->vdev);
 	if (rc)
 		goto free_dev;
 
 	rc = lsv_dev_lmap_init(dev, params);
 	if (rc)
-		goto close_back;
+		goto destroy_vdev;
 
 	if (params->dedup) {
 		rc = lsv_dev_dedup_init(dev);
@@ -166,8 +142,14 @@ s32 lsv_dev_create(const struct lsv_dev_params *params, struct lsv_dev **out)
 
 	*out = dev;
 
-	pr_info("lsv: created '%s' on %s, cell %u B, %llu cells, dedup %s\n", dev->front.name, dev->back.path,
-		dev->lmap.cell_size, dev->lmap.capacity_cells, dev->dedup ? "on" : "off");
+	pr_info("lsv: created '%s', layout %s, cell %u B, %llu cells, dedup %s\n",
+			dev->front.name, dev->vdev->ops->name,
+			dev->lmap.cell_size, dev->lmap.capacity_cells,
+			dev->dedup ? "on" : "off");
+
+	for (i = 0; i < dev->vdev->nr_members; i++)
+		pr_info("lsv: '%s': member %u on %s\n",
+				dev->front.name, i, dev->vdev->members[i].path);
 
 	return 0;
 
@@ -177,8 +159,8 @@ destroy_dedup:
 	lsv_dedup_destroy(dev->dedup);
 deinit_lmap:
 	lsv_lmap_deinit(&dev->lmap);
-close_back:
-	lsv_dev_close_back(dev);
+destroy_vdev:
+	lsv_vdev_destroy(dev->vdev);
 free_dev:
 	kfree(dev);
 	return rc;
@@ -198,7 +180,7 @@ void lsv_dev_destroy(struct lsv_dev *dev)
 	lsv_dedup_destroy(dev->dedup);
 	lsv_bio_deinit(dev);
 	lsv_lmap_deinit(&dev->lmap);
-	lsv_dev_close_back(dev);
+	lsv_vdev_destroy(dev->vdev);
 
 	kfree(dev);
 }

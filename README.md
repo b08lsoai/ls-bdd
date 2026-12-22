@@ -37,7 +37,8 @@ Devices are configured through configfs:
 
 ```bash
 mkdir /sys/kernel/config/lsv/lsv0
-echo /dev/ram0 > /sys/kernel/config/lsv/lsv0/backing_path
+echo /dev/ram0 > /sys/kernel/config/lsv/lsv0/back_paths
+echo linear    > /sys/kernel/config/lsv/lsv0/layout
 echo ht        > /sys/kernel/config/lsv/lsv0/index_ds
 echo 4096      > /sys/kernel/config/lsv/lsv0/cell_size
 echo "linear"  > /sys/kernel/config/lsv/lsv0/space_layout

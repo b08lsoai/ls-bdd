@@ -5,7 +5,8 @@ A device is described in configfs and instantiated by writing create_new
 (see src/ctl/configfs.c):
 
     mkdir /sys/kernel/config/lsv/<name>
-    echo /dev/ram0 > .../backing_path
+    echo /dev/ram0 > .../back_paths
+    echo linear    > .../layout
     echo ht        > .../index_ds
     echo 4096      > .../cell_size
     echo 1         > .../create_new
@@ -28,7 +29,7 @@ CONFIGFS_ROOT = Path("/sys/kernel/config")
 DEV_ROOT = Path("/dev")
 
 # Attributes in the order they are written; create_new always goes last.
-DEVICE_ATTRS = ("backing_path", "index_ds", "cell_size", "segment_size", "dedup")
+DEVICE_ATTRS = ("back_paths", "layout", "index_ds", "cell_size", "segment_size", "dedup")
 
 
 class LsvError(RuntimeError):
@@ -60,7 +61,8 @@ class DeviceSpec:
 
     def attrs(self) -> dict:
         values = {
-            "backing_path": self.backing,
+            "back_paths": self.backing,
+            "layout": "linear",
             "index_ds": self.index_ds,
             "cell_size": self.cell_size,
             "segment_size": self.segment_size,

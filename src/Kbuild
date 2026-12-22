@@ -104,6 +104,11 @@ lsv-core := main.o ctl/configfs.o core/dev.o core/lmap/lmap.o
 lsv-core += core/bio/bio.o core/bio/io.o
 lsv-core += core/dedup/dedup.o core/dedup/digest.o
 lsv-core += core/trace/trace.o
+lsv-core += $(addprefix core/vdev/, vdev.o layout_linear.o layout_raid0.o layout_raid1.o)
+
+ifneq ($(CONFIG_KUNIT),)
+lsv-core += core/vdev/tests/kunit_lsv_vdev.o
+endif
 
 lsv-ds := utils/ds_control.o utils/xxh3.o
 lsv-ds += $(addprefix $(DIR)/, btree_utils.o skiplist.o rbtree.o)
