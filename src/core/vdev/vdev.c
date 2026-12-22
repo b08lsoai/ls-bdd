@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <kunit/static_stub.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/math.h>
@@ -347,6 +348,8 @@ s32 lsv_vdev_member_submit(struct lsv_vio *vio, const struct lsv_vdev_target *t)
 {
 	struct lsv_member_io *member_io;
 	struct bio *clone;
+
+	KUNIT_STATIC_STUB_REDIRECT(lsv_vdev_member_submit, vio, t);
 
 	member_io = kmalloc(sizeof(*member_io), GFP_NOIO);
 	if (!member_io)
